@@ -9,8 +9,28 @@ option java_package = "com.gazelle.java.javaparser.v0";
 // JavaParser service is the RPCs between the gazelle java extension and the
 // java and Kotlin parsers.
 service JavaParser {
+  // Fingerprint the running parser and its dependencies for metadata reuse.
+  rpc CacheIdentity(CacheIdentityRequest) returns (CacheIdentityResponse) {}
   // Parse a Java or Kotlin package.
   rpc ParsePackage(ParsePackageRequest) returns (Package) {}
+
+  // Speculatively parse independent Java packages, isolating failures.
+  rpc ParseJavaPackages(ParseJavaPackagesRequest) returns (ParseJavaPackagesResponse) {}
+}
+
+message CacheIdentityRequest {}
+message CacheIdentityResponse {
+  string identity = 1;
+}
+
+message ParseJavaPackagesRequest {
+  repeated ParsePackageRequest packages = 1;
+}
+
+message ParseJavaPackagesResponse {
+  // Both maps use the workspace-relative directory as their key.
+  map<string, Package> packages = 1;
+  map<string, string> errors = 2;
 }
 
 // GL request to BFG to get imports during the Generate phase.
@@ -36,7 +56,7 @@ message Package {
   // Example: ["java.util.ArrayList", "org.junit.Test"]
   repeated string imported_classes = 2;
 
-  // As imports except with imported package names which didn't have specific classes imported (i.e. that were wildcard imports).
+  // Package-level hints from wildcard imports or named Kotlin function imports.
   repeated string imported_packages_without_specific_classes = 5;
 
   // Class names in the package with a main function.
@@ -58,6 +78,17 @@ message Package {
   // classes/objects and top-level functions/properties keyed as an importer records them.
   // Used to disambiguate split-package providers at class/symbol granularity.
   repeated string declared_classes = 8;
+
+  // Explicit wildcard imports, including type and static imports, with the trailing ".*".
+  repeated string wildcard_imports = 9;
+
+  // Internal names that also have a public declaration in the request's files. An import alone
+  // cannot establish internal access across distinct publication boundaries for these names.
+  repeated string ambiguous_internal_classes = 10;
+
+  // Whether the parsed files declare any Kotlin `internal` symbol at any nesting depth
+  // (including constructors, members, property accessors, and nested types).
+  bool has_internal_declarations = 11;
 }
 
 message PerClassMetadata {

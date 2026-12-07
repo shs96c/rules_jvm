@@ -2,8 +2,10 @@ package javaconfig
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
@@ -36,6 +38,11 @@ const (
 	// granularity (bazel).
 	// Can be either "package" or "module". Defaults to "package".
 	JavaModuleGranularityDirective = "java_module_granularity"
+
+	// JavaKotlinModuleName declares the logical Kotlin module shared by generated
+	// kt_jvm_library targets below this package. It is independent of Bazel package
+	// and source-ownership boundaries and is inherited by child packages.
+	JavaKotlinModuleName = "java_kotlin_module_name"
 
 	// JavaTestFileSuffixes indicates within a test directory which files are test classes vs utility classes,
 	// based on their basename.
@@ -70,11 +77,17 @@ const (
 	JavaAnnotationProcessorExtraImports = "java_annotation_processor_extra_imports"
 
 	// JavaResolveToJavaExports tells the code generator to favour resolving dependencies to java_exports where possible.
-	// If enabled, generated libraries will try to depend on java_exports targets that export a given package, instead of the underlying library.
+	// If enabled, generated libraries depend on owning publications or explicit API forwarders.
 	// This allows monorepos to closely match a traditional Gradle/Maven model where subprojects are published in jars.
 	// Can be either "true" or "false". Defaults to "true".
-	// Inherited by children packages, can only be set at the root of the repository.
+	// Inherited by child packages, which may override the value for their dependencies.
 	JavaResolveToJavaExports = "java_resolve_to_java_exports"
+
+	// JavaExportAdditionalKinds lists extra JVM library kinds eligible for subtree ownership.
+	JavaExportAdditionalKinds = "java_export_additional_kinds"
+
+	// JavaForwardAPI forwards a provider's own declarations through a publication.
+	JavaForwardAPI = "java_forward_api"
 
 	// JavaSourcesetRoot explicitly marks a directory as the root of a sourceset.
 	// This provides a clear override to the auto-detection algorithm.
@@ -138,25 +151,27 @@ func (c *Config) NewChild() *Config {
 		annotationProcessorExtraImports[key] = value.Clone()
 	}
 	return &Config{
-		parent:                 c,
-		extensionEnabled:       c.extensionEnabled,
-		isModuleRoot:           false,
-		generateProto:          c.generateProto,
-		generateProtoServices:  c.generateProtoServices,
-		generateBinary:         c.generateBinary,
-		generateResources:      c.generateResources,
-		resolveToJavaExports:   c.resolveToJavaExports,
-		kotlinEnabled:          c.kotlinEnabled,
-		mavenInstallFile:       c.mavenInstallFile,
-		mavenIndexFile:         c.mavenIndexFile,
-		moduleGranularity:      c.moduleGranularity,
-		repoRoot:               c.repoRoot,
-		testMode:               c.testMode,
-		customTestFileSuffixes: c.customTestFileSuffixes,
-		annotationToAttribute:  c.annotationToAttribute,
-		annotationToWrapper:    c.annotationToWrapper,
-		excludedArtifacts:      clonedExcludedArtifacts,
-		mavenRepositoryName:    c.mavenRepositoryName,
+		parent:                      c,
+		extensionEnabled:            c.extensionEnabled,
+		isModuleRoot:                false,
+		generateProto:               c.generateProto,
+		generateProtoServices:       c.generateProtoServices,
+		generateBinary:              c.generateBinary,
+		generateResources:           c.generateResources,
+		resolveToJavaExportsDefault: c.ResolveToJavaExports(),
+		additionalExportKinds:       c.additionalExportKinds,
+		kotlinEnabled:               c.kotlinEnabled,
+		mavenInstallFile:            c.mavenInstallFile,
+		mavenIndexFile:              c.mavenIndexFile,
+		moduleGranularity:           c.moduleGranularity,
+		kotlinModuleName:            c.kotlinModuleName,
+		repoRoot:                    c.repoRoot,
+		testMode:                    c.testMode,
+		customTestFileSuffixes:      c.customTestFileSuffixes,
+		annotationToAttribute:       c.annotationToAttribute,
+		annotationToWrapper:         c.annotationToWrapper,
+		excludedArtifacts:           clonedExcludedArtifacts,
+		mavenRepositoryName:         c.mavenRepositoryName,
 		annotationProcessorFullQualifiedClassToPluginClass: annotationProcessorFullQualifiedClassToPluginClass,
 		annotationProcessorExtraImports:                    annotationProcessorExtraImports,
 		libraryNamingConvention:                            c.libraryNamingConvention,
@@ -185,14 +200,17 @@ type Config struct {
 	generateProtoServices                              bool
 	generateBinary                                     bool
 	generateResources                                  bool
-	resolveToJavaExports                               *types.LateInit[bool]
+	resolveToJavaExportsDefault                        bool
+	resolveToJavaExports                               *bool
+	additionalExportKinds                              []string
 	kotlinEnabled                                      bool
 	mavenInstallFile                                   string
 	mavenIndexFile                                     string
 	moduleGranularity                                  string
+	kotlinModuleName                                   string
 	repoRoot                                           string
 	testMode                                           string
-	customTestFileSuffixes                             *[]string
+	customTestFileSuffixes                             []string
 	excludedArtifacts                                  map[string]struct{}
 	annotationToAttribute                              map[string]map[string]bzl.Expr
 	annotationToWrapper                                map[string]string
@@ -214,24 +232,24 @@ type LoadInfo struct {
 // New creates a new Config.
 func New(repoRoot string) *Config {
 	return &Config{
-		extensionEnabled:       true,
-		isModuleRoot:           false,
-		generateProto:          true,
-		generateProtoServices:  true,
-		generateBinary:         true,
-		generateResources:      true,
-		resolveToJavaExports:   types.NewLateInit[bool](true),
-		kotlinEnabled:          true,
-		mavenInstallFile:       "maven_install.json",
-		mavenIndexFile:         "maven_index.json",
-		moduleGranularity:      "package",
-		repoRoot:               repoRoot,
-		testMode:               "suite",
-		customTestFileSuffixes: nil,
-		excludedArtifacts:      make(map[string]struct{}),
-		annotationToAttribute:  make(map[string]map[string]bzl.Expr),
-		annotationToWrapper:    make(map[string]string),
-		mavenRepositoryName:    "maven",
+		extensionEnabled:            true,
+		isModuleRoot:                false,
+		generateProto:               true,
+		generateProtoServices:       true,
+		generateBinary:              true,
+		generateResources:           true,
+		resolveToJavaExportsDefault: true,
+		kotlinEnabled:               true,
+		mavenInstallFile:            "maven_install.json",
+		mavenIndexFile:              "maven_index.json",
+		moduleGranularity:           "package",
+		repoRoot:                    repoRoot,
+		testMode:                    "suite",
+		customTestFileSuffixes:      nil,
+		excludedArtifacts:           make(map[string]struct{}),
+		annotationToAttribute:       make(map[string]map[string]bzl.Expr),
+		annotationToWrapper:         make(map[string]string),
+		mavenRepositoryName:         "maven",
 		annotationProcessorFullQualifiedClassToPluginClass: make(map[string]*sorted_set.SortedSet[types.ClassName]),
 		annotationProcessorExtraImports:                    make(map[string]*sorted_set.SortedSet[types.ClassName]),
 		sourcesetRoot:                                      "",
@@ -332,21 +350,34 @@ func (c Config) ModuleGranularity() string {
 	return c.moduleGranularity
 }
 
+func (c Config) AdditionalExportKinds() []string { return c.additionalExportKinds }
+
+func (c *Config) SetAdditionalExportKinds(kinds []string) { c.additionalExportKinds = kinds }
+
 func (c *Config) SetModuleGranularity(granularity string) error {
 	if granularity != "module" && granularity != "package" && granularity != "scc" {
 		return fmt.Errorf("%s: possible values are module/package/scc", granularity)
 	}
 
-	// Both "module" (one coarse target) and "scc" (minimal fine-grained targets) aggregate
-	// the whole subtree at the topmost directory that enables them.
-	if granularity == "module" || granularity == "scc" {
-		if c.parent == nil || c.parent.moduleGranularity == "package" {
-			c.isModuleRoot = true
-		}
-	}
+	// NewChild copies granularity without calling this setter, so every explicit module/scc
+	// directive marks a root. This makes a nested explicit directive a real boundary even
+	// when its parent also aggregates at module granularity.
+	c.isModuleRoot = granularity == "module" || granularity == "scc"
 
 	c.moduleGranularity = granularity
 
+	return nil
+}
+
+func (c Config) KotlinModuleName() string {
+	return c.kotlinModuleName
+}
+
+func (c *Config) SetKotlinModuleName(name string) error {
+	if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("%q: Kotlin module name must be a non-empty value without whitespace", name)
+	}
+	c.kotlinModuleName = name
 	return nil
 }
 
@@ -367,7 +398,7 @@ func (c *Config) IsJavaTestFile(basename string) bool {
 	// This variable is generated by a genrule //java/gazelle/javaconfig:generate_default_java_test_patterns_src.
 	suffixes := defaultTestFileSuffixes
 	if c.customTestFileSuffixes != nil {
-		suffixes = *c.customTestFileSuffixes
+		suffixes = c.customTestFileSuffixes
 	}
 	for _, suffix := range suffixes {
 		if strings.HasSuffix(basename, suffix) {
@@ -379,20 +410,35 @@ func (c *Config) IsJavaTestFile(basename string) bool {
 
 func (c *Config) SetJavaTestFileSuffixes(suffixesString string) error {
 	suffixes := strings.Split(suffixesString, ",")
-	if equalStringSlices(suffixes, defaultTestFileSuffixes) {
+	if slices.Equal(suffixes, defaultTestFileSuffixes) {
 		c.customTestFileSuffixes = nil
 	} else {
-		c.customTestFileSuffixes = &suffixes
+		c.customTestFileSuffixes = suffixes
 	}
 	return nil
 }
 
-func (c *Config) GetCustomJavaTestFileSuffixes() *[]string {
+func (c *Config) GetCustomJavaTestFileSuffixes() []string {
 	return c.customTestFileSuffixes
 }
 
 func (c Config) ExcludedArtifacts() map[string]struct{} {
 	return c.excludedArtifacts
+}
+
+// WithExcludedArtifacts returns a same-package config with additional exclusions.
+// All other config is shared for read-only use during resolution.
+func (c *Config) WithExcludedArtifacts(labels []string) *Config {
+	if len(labels) == 0 {
+		return c
+	}
+	result := *c
+	result.excludedArtifacts = make(map[string]struct{}, len(c.excludedArtifacts)+len(labels))
+	maps.Copy(result.excludedArtifacts, c.excludedArtifacts)
+	for _, label := range labels {
+		result.excludedArtifacts[label] = struct{}{}
+	}
+	return &result
 }
 
 func (c *Config) AddExcludedArtifact(s string) error {
@@ -458,15 +504,21 @@ func (c *Config) AddAnnotationProcessorExtraImport(annotationClass types.ClassNa
 }
 
 func (c *Config) ResolveToJavaExports() bool {
-	return c.resolveToJavaExports.Value()
+	if c.resolveToJavaExports != nil {
+		return *c.resolveToJavaExports
+	}
+	return c.resolveToJavaExportsDefault
 }
 
 func (c *Config) CanSetResolveToJavaExports() bool {
-	return !c.resolveToJavaExports.IsInitialized()
+	return c.resolveToJavaExports == nil
 }
 
 func (c *Config) SetResolveToJavaExports(resolve bool) {
-	c.resolveToJavaExports.Initialize(resolve)
+	if c.resolveToJavaExports != nil {
+		panic("Trying to initialize resolveToJavaExports that's already initialized.")
+	}
+	c.resolveToJavaExports = &resolve
 }
 
 func (c *Config) SourcesetRoot() string {
@@ -522,16 +574,4 @@ func (c *Config) MapTestSuiteName(dirname string, isModule bool) string {
 		convention = "{dirname}-tests"
 	}
 	return strings.ReplaceAll(convention, "{dirname}", dirname)
-}
-
-func equalStringSlices(l, r []string) bool {
-	if len(l) != len(r) {
-		return false
-	}
-	for i := range l {
-		if l[i] != r[i] {
-			return false
-		}
-	}
-	return true
 }

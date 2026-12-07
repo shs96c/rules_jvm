@@ -2,12 +2,14 @@ package maven
 
 import (
 	"fmt"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/bazel"
-	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven/multiset"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_multiset"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/label"
 	"github.com/rs/zerolog"
@@ -37,12 +39,36 @@ type Resolver interface {
 	ResolveClass(className types.ClassName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) (label.Label, error)
 }
 
+// ExactClassResolver separates a full-name match from enclosing-class fallback.
+type ExactClassResolver interface {
+	ResolveExactClass(className types.ClassName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) (label.Label, error)
+}
+
+// CompileResolver is an optional extension for languages whose compiler needs
+// same-package artifacts that are implementation dependencies of the artifact
+// selected for an imported symbol. Kotlin top-level functions are one example:
+// their public signature may expose types from a dependency jar in the same
+// package even though the imported symbol itself has one exact owner.
+type CompileResolver interface {
+	ResolveCompilePackage(pkg types.PackageName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) ([]label.Label, error)
+	CompileCompanions(pkg types.PackageName, selected []label.Label, excludedArtifacts map[string]struct{}, mavenRepositoryName string) []label.Label
+}
+
 // resolver finds Maven provided packages by reading the maven_install.json
 // file from rules_jvm_external.
 type resolver struct {
-	data       *multiset.StringMultiSet
-	classIndex map[string]string
-	logger     zerolog.Logger
+	data         *sorted_multiset.SortedMultiSet[string, string]
+	classIndex   map[string][]string
+	dependencies map[string][]string
+	logger       zerolog.Logger
+
+	closureMu          sync.Mutex
+	dependencyClosures map[dependencyClosureKey][]string
+}
+
+type dependencyClosureKey struct {
+	pkg  types.PackageName
+	root string
 }
 
 // ResolverOption configures a resolver.
@@ -84,9 +110,10 @@ func NewResolver(opts ...ResolverOption) (Resolver, error) {
 	}
 
 	r := resolver{
-		data:       multiset.NewStringMultiSet(),
-		classIndex: make(map[string]string),
-		logger:     cfg.logger.With().Str("_c", "maven-resolver").Logger(),
+		data:         sorted_multiset.NewSortedMultiSet[string, string](),
+		classIndex:   make(map[string][]string),
+		dependencies: make(map[string][]string),
+		logger:       cfg.logger.With().Str("_c", "maven-resolver").Logger(),
 	}
 
 	var c lockFile
@@ -131,11 +158,21 @@ func NewResolver(opts ...ResolverOption) (Resolver, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse coordinate %v: %w", coords, err)
 		}
+		artifact := coords.ArtifactString()
+		for _, directDepName := range c.ListDirectDependencies(depName) {
+			directCoords, err := ParseCoordinate(c.GetDependencyCoordinates(directDepName))
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse direct dependency coordinate %q: %w", directDepName, err)
+			}
+			r.dependencies[artifact] = append(r.dependencies[artifact], directCoords.ArtifactString())
+		}
+		slices.Sort(r.dependencies[artifact])
+		r.dependencies[artifact] = slices.Compact(r.dependencies[artifact])
 		for _, pkg := range c.ListDependencyPackages(depName) {
-			r.data.Add(pkg, coords.ArtifactString())
+			r.data.Add(pkg, artifact)
 		}
 		for _, class := range c.ListDependencyClasses(depName) {
-			r.classIndex[class] = coords.ArtifactString()
+			r.classIndex[class] = append(r.classIndex[class], artifact)
 		}
 	}
 
@@ -143,9 +180,8 @@ func NewResolver(opts ...ResolverOption) (Resolver, error) {
 	// versionless coordinate (group:artifact[:extension[:classifier]]); plain,
 	// packaging-qualified, and classifier-qualified keys are all seeded the same
 	// way, so a class living only in a classifier jar (e.g. test-fixtures) resolves
-	// just like any other. Keys are seeded most-qualified first so that, on a class
-	// FQCN collision between a plain and a classifier jar, the plain jar's later
-	// overwrite wins.
+	// just like any other. Retain all exact owners so exclusions cannot erase a
+	// competing provider and unrelated artifacts cannot overwrite each other.
 	if index != nil {
 		for _, key := range indexKeys(index) {
 			coords, err := parseIndexKey(key)
@@ -155,12 +191,22 @@ func NewResolver(opts ...ResolverOption) (Resolver, error) {
 			r.seedIndexKey(index, key, coords.ArtifactString())
 		}
 	}
+	for class, owners := range r.classIndex {
+		r.classIndex[class] = uniqueSortedStrings(owners)
+	}
 
 	return &r, nil
 }
 
-// indexKeys returns the union of the index's package and class keys, ordered
-// most-qualified first so plain coordinates seed last.
+func uniqueSortedStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	slices.Sort(values)
+	return slices.Compact(values)
+}
+
+// indexKeys returns the union of the index's package and class keys in a stable order.
 func indexKeys(index *IndexFile) []string {
 	seen := make(map[string]struct{}, len(index.Classes)+len(index.Packages))
 	for key := range index.Classes {
@@ -169,18 +215,7 @@ func indexKeys(index *IndexFile) []string {
 	for key := range index.Packages {
 		seen[key] = struct{}{}
 	}
-	keys := make([]string, 0, len(seen))
-	for key := range seen {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		ci, cj := strings.Count(keys[i], ":"), strings.Count(keys[j], ":")
-		if ci != cj {
-			return ci > cj
-		}
-		return keys[i] < keys[j]
-	})
-	return keys
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // seedIndexKey records the packages and classes the index attributes to key,
@@ -199,7 +234,7 @@ func (r *resolver) seedIndexKey(index *IndexFile, key, artifactString string) {
 				if pkg != "" {
 					fqcn = pkg + "." + cls
 				}
-				r.classIndex[fqcn] = artifactString
+				r.classIndex[fqcn] = append(r.classIndex[fqcn], artifactString)
 			}
 		}
 	}
@@ -212,57 +247,226 @@ func (r *resolver) seedIndexKey(index *IndexFile, key, artifactString string) {
 }
 
 func (r *resolver) Resolve(pkg types.PackageName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) (label.Label, error) {
-	v, found := r.data.Get(pkg.Name)
-	if !found {
-		return label.NoLabel, &NoExternalImportsError{PackageName: pkg.Name}
-	}
-
-	var filtered []string
-	for k := range v {
-		if _, excluded := excludedArtifacts[LabelFromArtifact(mavenRepositoryName, k).String()]; excluded {
-			continue
-		}
-		filtered = append(filtered, LabelFromArtifact(mavenRepositoryName, k).String())
-	}
-	sort.Strings(filtered)
+	owners := r.packageOwners(pkg, excludedArtifacts, mavenRepositoryName)
+	filtered := labelsForArtifacts(mavenRepositoryName, owners)
 
 	switch len(filtered) {
 	case 0:
 		return label.NoLabel, &NoExternalImportsError{PackageName: pkg.Name}
 
 	case 1:
-		var ret string
-		for _, r := range filtered {
-			ret = r
-			break
-		}
-		return label.Parse(ret)
+		return filtered[0], nil
 
 	default:
+		possible := make([]string, 0, len(filtered))
+		for _, l := range filtered {
+			possible = append(possible, l.String())
+		}
 		return label.NoLabel, &MultipleExternalImportsError{
 			PackageName:      pkg.Name,
-			PossiblePackages: filtered,
+			PossiblePackages: possible,
 		}
 	}
 }
 
+// ResolveCompilePackage resolves a package-only import when its split-package
+// owners form one dependency-rooted compile group. The unique root is returned
+// first; the remaining labels are its same-package dependency companions.
+func (r *resolver) ResolveCompilePackage(pkg types.PackageName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) ([]label.Label, error) {
+	owners := r.packageOwners(pkg, excludedArtifacts, mavenRepositoryName)
+	switch len(owners) {
+	case 0:
+		return nil, &NoExternalImportsError{PackageName: pkg.Name}
+	case 1:
+		return r.labelsForCompileGroup(pkg, owners[0], excludedArtifacts, mavenRepositoryName), nil
+	}
+
+	var roots []string
+	for _, owner := range owners {
+		group := r.samePackageDependencyArtifacts(pkg, owner, excludedArtifacts, mavenRepositoryName)
+		if len(group) == len(owners) {
+			roots = append(roots, owner)
+		}
+	}
+	if len(roots) != 1 {
+		possible := make([]string, 0, len(owners))
+		for _, l := range labelsForArtifacts(mavenRepositoryName, owners) {
+			possible = append(possible, l.String())
+		}
+		return nil, &MultipleExternalImportsError{
+			PackageName:      pkg.Name,
+			PossiblePackages: possible,
+		}
+	}
+
+	return r.labelsForCompileGroup(pkg, roots[0], excludedArtifacts, mavenRepositoryName), nil
+}
+
+// CompileCompanions returns the same-package portion of the Maven dependency
+// closure rooted at selected package owners. It never adds an arbitrary split
+// owner: the selected artifact must own pkg, and every addition must be both a
+// dependency of that owner and an exact owner of pkg itself.
+func (r *resolver) CompileCompanions(pkg types.PackageName, selected []label.Label, excludedArtifacts map[string]struct{}, mavenRepositoryName string) []label.Label {
+	owners := r.packageOwners(pkg, excludedArtifacts, mavenRepositoryName)
+	// One owner needs one membership scan, not a selected-label map. Use a map
+	// for multiple owners to keep the total work linear.
+	var selectedSet map[label.Label]struct{}
+	if len(owners) > 1 {
+		selectedSet = make(map[label.Label]struct{}, len(selected))
+		for _, l := range selected {
+			selectedSet[l] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(owners))
+	var artifacts []string
+	for _, owner := range owners {
+		ownerLabel := LabelFromArtifact(mavenRepositoryName, owner)
+		_, selectedOwner := selectedSet[ownerLabel]
+		if len(owners) == 1 {
+			selectedOwner = slices.Contains(selected, ownerLabel)
+		}
+		if !selectedOwner {
+			continue
+		}
+		for _, artifact := range r.samePackageDependencyArtifacts(pkg, owner, excludedArtifacts, mavenRepositoryName) {
+			if _, ok := seen[artifact]; ok {
+				continue
+			}
+			seen[artifact] = struct{}{}
+			artifacts = append(artifacts, artifact)
+		}
+	}
+	return labelsForArtifacts(mavenRepositoryName, artifacts)
+}
+
+func (r *resolver) packageOwners(pkg types.PackageName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) []string {
+	v := r.data.SortedValues(pkg.Name)
+	if len(v) == 0 {
+		return nil
+	}
+
+	owners := make([]string, 0, len(v))
+	for _, artifact := range v {
+		if _, excluded := excludedArtifacts[LabelFromArtifact(mavenRepositoryName, artifact).String()]; excluded {
+			continue
+		}
+		owners = append(owners, artifact)
+	}
+	return owners
+}
+
+func (r *resolver) samePackageDependencyArtifacts(pkg types.PackageName, root string, excludedArtifacts map[string]struct{}, mavenRepositoryName string) []string {
+	// Graph and package ownership are fixed by NewResolver. Exclusions only
+	// filter owners, so apply them after looking up the unfiltered closure.
+	r.closureMu.Lock()
+	defer r.closureMu.Unlock()
+	key := dependencyClosureKey{pkg: pkg, root: root}
+	artifacts, found := r.dependencyClosures[key]
+	if !found {
+		artifacts = r.collectSamePackageDependencyArtifacts(pkg, root)
+		if r.dependencyClosures == nil {
+			r.dependencyClosures = make(map[dependencyClosureKey][]string)
+		}
+		r.dependencyClosures[key] = artifacts
+	}
+
+	filtered := make([]string, 0, len(artifacts))
+	for _, artifact := range artifacts {
+		if len(excludedArtifacts) > 0 {
+			if _, excluded := excludedArtifacts[LabelFromArtifact(mavenRepositoryName, artifact).String()]; excluded {
+				continue
+			}
+		}
+		filtered = append(filtered, artifact)
+	}
+	return filtered
+}
+
+func (r *resolver) collectSamePackageDependencyArtifacts(pkg types.PackageName, root string) []string {
+	owners := r.data.Values(pkg.Name)
+	visited := make(map[string]struct{})
+	stack := []string{root}
+	reachableOwners := make(map[string]struct{})
+	for len(stack) > 0 {
+		artifact := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, ok := visited[artifact]; ok {
+			continue
+		}
+		visited[artifact] = struct{}{}
+		if owners.Contains(artifact) {
+			reachableOwners[artifact] = struct{}{}
+		}
+		stack = append(stack, r.dependencies[artifact]...)
+	}
+
+	companions := make([]string, 0, len(reachableOwners))
+	for artifact := range reachableOwners {
+		if artifact != root {
+			companions = append(companions, artifact)
+		}
+	}
+	slices.Sort(companions)
+	if _, ok := reachableOwners[root]; !ok {
+		return companions
+	}
+	return append([]string{root}, companions...)
+}
+
+func (r *resolver) labelsForCompileGroup(pkg types.PackageName, root string, excludedArtifacts map[string]struct{}, mavenRepositoryName string) []label.Label {
+	return labelsForArtifacts(mavenRepositoryName, r.samePackageDependencyArtifacts(pkg, root, excludedArtifacts, mavenRepositoryName))
+}
+
+func labelsForArtifacts(mavenRepositoryName string, artifacts []string) []label.Label {
+	labels := make([]label.Label, 0, len(artifacts))
+	for _, artifact := range artifacts {
+		labels = append(labels, LabelFromArtifact(mavenRepositoryName, artifact))
+	}
+	return labels
+}
+
 func (r *resolver) ResolveClass(className types.ClassName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) (label.Label, error) {
-	artifact, found := r.classIndex[className.FullyQualifiedClassName()]
-	if !found {
-		// rules_jvm_external intentionally indexes only top-level classes. A named nested
-		// class is compiled into the same artifact as its outer class, so use the indexed
-		// outer class as its owner when the full source-level name has no entry.
-		artifact, found = r.classIndex[className.FullyQualifiedOuterClassName()]
+	if _, found := r.classIndex[className.FullyQualifiedClassName()]; found {
+		return r.ResolveExactClass(className, excludedArtifacts, mavenRepositoryName)
 	}
-	if !found {
-		return label.NoLabel, nil
-	}
+	// rules_jvm_external indexes top-level classes; nested classes share their jar.
+	outer := types.NewClassName(className.PackageName(), className.BareOuterClassName())
+	return r.ResolveExactClass(outer, excludedArtifacts, mavenRepositoryName)
+}
 
-	if _, excluded := excludedArtifacts[LabelFromArtifact(mavenRepositoryName, artifact).String()]; excluded {
-		return label.NoLabel, nil
+func (r *resolver) ResolveExactClass(className types.ClassName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) (label.Label, error) {
+	var owners []string
+	for _, artifact := range r.classIndex[className.FullyQualifiedClassName()] {
+		if _, excluded := excludedArtifacts[LabelFromArtifact(mavenRepositoryName, artifact).String()]; !excluded {
+			owners = append(owners, artifact)
+		}
 	}
-
-	return LabelFromArtifact(mavenRepositoryName, artifact), nil
+	if len(owners) > 1 {
+		plain := make(map[string]bool, len(owners))
+		for _, artifact := range owners {
+			plain[artifact] = true
+		}
+		// Prefer a module's plain jar over its classifiers only while it is eligible.
+		owners = slices.DeleteFunc(owners, func(artifact string) bool {
+			parts := strings.SplitN(artifact, ":", 3)
+			return len(parts) == 3 && plain[parts[0]+":"+parts[1]]
+		})
+	}
+	switch len(owners) {
+	case 0:
+		return label.NoLabel, nil
+	case 1:
+		return LabelFromArtifact(mavenRepositoryName, owners[0]), nil
+	default:
+		possible := make([]string, 0, len(owners))
+		for _, owner := range labelsForArtifacts(mavenRepositoryName, owners) {
+			possible = append(possible, owner.String())
+		}
+		return label.NoLabel, &MultipleExternalImportsError{
+			PackageName:      className.FullyQualifiedClassName(),
+			PossiblePackages: possible,
+		}
+	}
 }
 
 func LabelFromArtifact(mavenRepositoryName string, artifact string) label.Label {

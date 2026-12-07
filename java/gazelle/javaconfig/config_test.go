@@ -6,6 +6,30 @@ import (
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
 )
 
+func TestWithExcludedArtifactsPreservesSamePackageConfig(t *testing.T) {
+	cfg := javaconfig.New(".")
+	cfg.SetSourcesetRoot("module/src/main")
+	cfg.SetStripResourcesPrefix("resources")
+	cfg.SetResolveToJavaExports(false)
+	if err := cfg.SetModuleGranularity("scc"); err != nil {
+		t.Fatal(err)
+	}
+	cfg.AddExcludedArtifact("@maven//:existing")
+	copy := cfg.WithExcludedArtifacts([]string{"@maven//:publication"})
+	if copy.SourcesetRoot() != cfg.SourcesetRoot() || copy.StripResourcesPrefix() != cfg.StripResourcesPrefix() ||
+		!copy.IsModuleRoot() || copy.ResolveToJavaExports() {
+		t.Fatal("resolution copy lost package-local settings")
+	}
+	for _, label := range []string{"@maven//:existing", "@maven//:publication"} {
+		if _, found := copy.ExcludedArtifacts()[label]; !found {
+			t.Errorf("missing excluded artifact %s from resolution copy", label)
+		}
+	}
+	if _, found := cfg.ExcludedArtifacts()["@maven//:publication"]; found {
+		t.Error("resolution copy changed the original exclusions")
+	}
+}
+
 func TestDefaultTestSuffixes(t *testing.T) {
 	for file, want := range map[string]bool{
 		"":                    false,
@@ -147,5 +171,45 @@ func TestGenerateProtoInheritsToChild(t *testing.T) {
 
 	if child := parent.NewChild(); child.GenerateProto() {
 		t.Fatalf("child did not inherit generateProto=false from parent; got true")
+	}
+}
+
+func TestKotlinModuleNameInheritsToChild(t *testing.T) {
+	parent := javaconfig.New("/tmp")
+	if err := parent.SetKotlinModuleName("shared_module"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := parent.NewChild().KotlinModuleName(); got != "shared_module" {
+		t.Fatalf("child KotlinModuleName() = %q, want shared_module", got)
+	}
+}
+
+func TestSetKotlinModuleNameValidation(t *testing.T) {
+	for _, invalid := range []string{"", " two", "two ", "two modules"} {
+		if err := javaconfig.New("/tmp").SetKotlinModuleName(invalid); err == nil {
+			t.Errorf("SetKotlinModuleName(%q) unexpectedly succeeded", invalid)
+		}
+	}
+}
+
+func TestResolveToJavaExportsIsInheritedAndCanBeOverridden(t *testing.T) {
+	root := javaconfig.New("/tmp")
+	if !root.ResolveToJavaExports() || !root.NewChild().ResolveToJavaExports() {
+		t.Fatal("default projection must remain enabled")
+	}
+	root.SetResolveToJavaExports(false)
+	child := root.NewChild()
+	if child.ResolveToJavaExports() || !child.CanSetResolveToJavaExports() {
+		t.Fatal("child must inherit disabled projection and permit its own override")
+	}
+	child.SetResolveToJavaExports(true)
+	grandchild := child.NewChild()
+	grandchild.SetResolveToJavaExports(false)
+	if root.ResolveToJavaExports() || root.NewChild().ResolveToJavaExports() || !child.ResolveToJavaExports() || !child.NewChild().ResolveToJavaExports() || grandchild.ResolveToJavaExports() {
+		t.Fatal("overrides must remain local and descendants must inherit their nearest parent")
+	}
+	if root.CanSetResolveToJavaExports() || child.CanSetResolveToJavaExports() || grandchild.CanSetResolveToJavaExports() {
+		t.Fatal("each package must reject a second initialisation")
 	}
 }

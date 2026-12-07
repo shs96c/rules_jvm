@@ -1,6 +1,16 @@
-load("@contrib_rules_jvm//java:defs.bzl", "java_test_suite")
+load("@rules_java//java:defs.bzl", "java_library")
 
-java_test_suite(
+java_library(
     name = "justhelpers",
+    testonly = True,
     srcs = ["Helper.java"],
+    visibility = ["//:__subpackages__"],
+)
+
+alias(
+    name = "justhelpers-test-lib",
+    testonly = True,
+    actual = ":justhelpers",
+    deprecation = "This test helper alias is deprecated; use :justhelpers instead.",
+    visibility = ["//:__subpackages__"],
 )
