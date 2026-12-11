@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 )
 
 type lockFile interface {
 	ListDependencies() []string
 	GetDependencyCoordinates(name string) string
+	ListDirectDependencies(name string) []string
 	ListDependencyPackages(name string) []string
 	ListDependencyClasses(name string) []string
 }
@@ -54,6 +56,15 @@ func (f *lockFileV1) GetDependencyCoordinates(name string) string {
 	return name
 }
 
+func (f *lockFileV1) ListDirectDependencies(name string) []string {
+	for _, dep := range f.DependencyTree.Dependencies {
+		if dep.Coord == name {
+			return dep.DirectDependencies
+		}
+	}
+	panic(fmt.Sprintf("did not find dependency information for %s", name))
+}
+
 func (f *lockFileV1) ListDependencyPackages(name string) []string {
 	for _, dep := range f.DependencyTree.Dependencies {
 		if dep.Coord == name {
@@ -88,6 +99,10 @@ func (f *lockFileV2) ListDependencies() []string {
 
 func (f *lockFileV2) GetDependencyCoordinates(name string) string {
 	return name + ":" + f.Artifacts[name].Version
+}
+
+func (f *lockFileV2) ListDirectDependencies(name string) []string {
+	return f.Dependencies[name]
 }
 
 func (f *lockFileV2) ListDependencyPackages(name string) []string {
@@ -133,6 +148,10 @@ func loadConfiguration(filename string) (lockFile, error) {
 		return nil, err
 	}
 
+	if versionFile.Version == "4" {
+		return loadV4Configuration(data)
+	}
+
 	// Identify the v2 or v3 lockfile following
 	// https://github.com/bazelbuild/rules_jvm_external/blob/c0436bd77c94b19004436ed4be7a9cf25af7f1a2/private/rules/v2_lock_file.bzl#L16-L27
 	// v3 uses the same structure as v2 for the fields we need (artifacts, dependencies, packages, repositories)
@@ -157,4 +176,53 @@ func loadConfiguration(filename string) (lockFile, error) {
 	}
 
 	return nil, fmt.Errorf("unknown version %#v", versionFile)
+}
+
+// Adapt compact records to the versionless identities used by the resolver and index.
+func loadV4Configuration(data []byte) (lockFile, error) {
+	var raw struct {
+		Artifacts    [][]json.RawMessage `json:"artifacts"`
+		Dependencies map[string][]string `json:"dependencies"`
+		Packages     map[string][]string `json:"packages"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	config := &lockFileV2{Artifacts: make(map[string]lockFileV2_Artifact), Dependencies: raw.Dependencies, Packages: raw.Packages}
+	for _, row := range raw.Artifacts {
+		if len(row) != 3 && len(row) != 4 {
+			return nil, fmt.Errorf("invalid v4 Maven artifact record: expected 3 or 4 fields")
+		}
+		var external string
+		if err := json.Unmarshal(row[0], &external); err != nil {
+			return nil, err
+		}
+		coordinate, extension, qualified := strings.Cut(external, "@")
+		parts := strings.Split(coordinate, ":")
+		if len(parts) != 3 && len(parts) != 4 {
+			return nil, fmt.Errorf("invalid v4 Maven coordinate %q", external)
+		}
+		if !qualified {
+			extension = "jar"
+		}
+		if extension == "" || strings.ContainsAny(extension, "@:") {
+			return nil, fmt.Errorf("invalid v4 Maven coordinate %q", external)
+		}
+		for _, part := range parts {
+			if part == "" {
+				return nil, fmt.Errorf("invalid v4 Maven coordinate %q", external)
+			}
+		}
+		identity := strings.Join(parts[:2], ":")
+		if len(parts) == 4 && parts[3] != "jar" {
+			identity += ":" + extension + ":" + parts[3]
+		} else if extension != "jar" {
+			identity += ":" + extension
+		}
+		if _, exists := config.Artifacts[identity]; exists {
+			return nil, fmt.Errorf("duplicate v4 Maven artifact %q", identity)
+		}
+		config.Artifacts[identity] = lockFileV2_Artifact{Version: parts[2]}
+	}
+	return config, nil
 }
